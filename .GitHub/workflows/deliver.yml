@@ -1,0 +1,35 @@
+name: Daily Hindu Newspaper to Dropbox
+
+on:
+  schedule:
+    # Runs daily at 01:00 UTC (06:30 AM IST)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Calibre
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y calibre
+
+      - name: Convert The Hindu Recipe to EPUB
+        run: |
+          FILE_NAME="The_Hindu_$(date +%Y-%m-%d).epub"
+          ebook-convert hindu.recipe "$FILE_NAME"
+          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
+
+      - name: Upload to Dropbox
+        uses: Lewuathe/dropbox-github-action@v1.0.3
+        with:
+          dropbox-app-key: ${{ secrets.DROPBOX_APP_KEY }}
+          dropbox-app-secret: ${{ secrets.DROPBOX_APP_SECRET }}
+          dropbox-refresh-token: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          source-path: ${{ env.FILE_NAME }}
+          target-path: /Newspaper/${{ env.FILE_NAME }}
+          write-mode: overwrite
