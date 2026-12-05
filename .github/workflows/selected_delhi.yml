@@ -10,15 +10,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Calibre, OCR, and HTML Parsers
+      - name: Install Calibre, OCR, and Scraping Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y calibre tesseract-ocr python3-bs4 python3-lxml
+          sudo apt-get install -y calibre tesseract-ocr python3-bs4 python3-lxml python3-requests
+          pip install --break-system-packages trafilatura curl_cffi
 
       - name: Fetch Images, Filter Both Newspapers & Build Multi-Level EPUB
         run: |
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
-          curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/indian_express.recipe -o indian_express.recipe
 
           ACCESS_TOKEN=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
             -d grant_type=refresh_token \
@@ -26,7 +26,6 @@ jobs:
             -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}" \
             | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
 
-          # Download the 2 most recent images from /Newspaper/input
           PATHS=$(curl -s -X POST https://api.dropboxapi.com/2/files/list_folder \
             --header "Authorization: Bearer $ACCESS_TOKEN" \
             --header "Content-Type: application/json" \
@@ -52,7 +51,7 @@ jobs:
           done <<< "$PATHS"
 
           cat << 'EOF' > prepare_recipes.py
-          import glob, re, datetime
+          import glob, re, json, datetime
 
           hindu_targets, ie_targets = [], []
           edition_date = datetime.date.today().strftime("%Y-%m-%d")
@@ -77,12 +76,15 @@ jobs:
                   chunk = re.split(r'[•\*\u2022¢]|THE HINDU|INDIAN EXPRESS', chunk, flags=re.IGNORECASE)[-1]
                   cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9]+', '', chunk).strip()
                   if len(cleaned) >= 6:
-                      targets.append(cleaned.lower())
+                      targets.append(cleaned)
 
               if is_ie:
                   ie_targets.extend(targets)
               else:
-                  hindu_targets.extend(targets)
+                  hindu_targets.extend([t.lower() for t in targets])
+
+          with open("ie_targets.json", "w") as f:
+              json.dump(ie_targets, f)
 
           print(f"EDITION_DATE={edition_date}")
           print(f"HINDU_COUNT={len(hindu_targets)}")
@@ -112,32 +114,6 @@ jobs:
               assert cnt == 1, "Could not patch hindu.recipe"
               with open("hindu.recipe", "w") as f:
                   f.write(code)
-
-          if ie_targets:
-              with open("indian_express.recipe", "r") as f:
-                  ie_code = f.read()
-
-              filter_method = f"""
-              def parse_feeds(self):
-                  feeds = super().parse_feeds()
-                  import difflib, re
-                  TARGETS = {repr(ie_targets)}
-                  for feed in feeds:
-                      kept = []
-                      for art in feed.articles:
-                          t_clean = re.sub(r'[^a-z0-9\\s]', '', art.title.lower()).strip()
-                          if any(
-                              difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.70
-                              or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
-                              for tgt in TARGETS
-                          ):
-                              kept.append(art)
-                      feed.articles = kept
-                  return [f for f in feeds if f.articles]
-          """
-              ie_code = ie_code.rstrip() + "\n" + filter_method + "\n"
-              with open("indian_express.recipe", "w") as f:
-                  f.write(ie_code)
           EOF
 
           eval "$(python3 prepare_recipes.py)"
@@ -148,17 +124,93 @@ jobs:
             ebook-convert hindu.recipe hindu.epub --recipe-specific-option location:delhi --recipe-specific-option date:$EDITION_DATE || true
           fi
 
-          if [ "$IE_COUNT" -gt 0 ]; then
-            ebook-convert indian_express.recipe ie.epub || true
-          fi
+          cat << 'EOF' > fetch_ie.py
+          import os, json, re, time, urllib.parse, trafilatura
+          from curl_cffi import requests as cffi_requests
+          from bs4 import BeautifulSoup
 
-          if [ ! -f hindu.epub ] && [ ! -f ie.epub ]; then
-            echo "Neither newspaper produced an EPUB."
-            exit 1
-          fi
+          with open("ie_targets.json") as f:
+              targets = json.load(f)
+
+          if not targets:
+              exit(0)
+
+          os.makedirs("ie_images", exist_ok=True)
+          session = cffi_requests.Session(impersonate="chrome")
+          sections = {}
+
+          for idx, headline in enumerate(targets, 1):
+              article_url = None
+              try:
+                  ddg_resp = session.post(
+                      "https://html.duckduckgo.com/html/",
+                      data={"q": f'site:indianexpress.com/article {headline}'},
+                      timeout=15
+                  )
+                  ddg_soup = BeautifulSoup(ddg_resp.text, "lxml")
+                  for a in ddg_soup.select("a.result__a"):
+                      href = a.get("href", "")
+                      if "uddg=" in href:
+                          parsed_q = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                          candidate = parsed_q.get("uddg", [""])[0]
+                      else:
+                          candidate = href
+                      if "indianexpress.com/article/" in candidate:
+                          article_url = candidate
+                          break
+              except Exception as e:
+                  print(f"Search error for '{headline}': {e}")
+
+              if not article_url:
+                  print(f"IE Not found: {headline}")
+                  continue
+
+              try:
+                  art_resp = session.get(article_url, timeout=20)
+                  page_html = art_resp.text
+              except Exception as e:
+                  print(f"Fetch error for '{article_url}': {e}")
+                  continue
+
+              extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
+              if not extracted_xml:
+                  print(f"IE Extraction empty: {headline}")
+                  continue
+
+              xsoup = BeautifulSoup(extracted_xml, "xml")
+              paras = [f"<p>{p.get_text()}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
+              if not paras:
+                  continue
+
+              print(f"IE Matched: {headline} -> {article_url}")
+
+              img_html = ""
+              page_soup = BeautifulSoup(page_html, "lxml")
+              og_img = page_soup.find("meta", property="og:image")
+              if og_img and og_img.get("content"):
+                  try:
+                      img_resp = session.get(og_img["content"], timeout=15)
+                      if img_resp.status_code == 200 and len(img_resp.content) > 2000:
+                          img_path = os.path.abspath(f"ie_images/ie_{idx}.jpg")
+                          with open(img_path, "wb") as imf:
+                              imf.write(img_resp.content)
+                          img_html = f'<p><img src="{img_path}" /></p>'
+                  except Exception:
+                      pass
+
+              sec_match = re.search(r'indianexpress\.com/article/([^/]+)/', article_url)
+              sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
+              sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
+              time.sleep(1.5)
+
+          with open("ie_sections.json", "w") as f:
+              json.dump(sections, f)
+          EOF
+
+          python3 fetch_ie.py
 
           cat << 'EOF' > merge_multilevel.py
-          import zipfile, os, html
+          import zipfile, os, html, json
           from bs4 import BeautifulSoup
 
           def extract_structured_sections(epub_path, extract_dir):
@@ -192,27 +244,26 @@ jobs:
                               full_src = os.path.normpath(os.path.join(ncx_dir, src_file))
                               if not os.path.exists(full_src):
                                   continue
+                              art_dir = os.path.dirname(full_src)
                               with open(full_src, "r", encoding="utf-8", errors="ignore") as af:
                                   art_soup = BeautifulSoup(af.read(), "lxml")
                               body = art_soup.find("body")
                               if not body:
                                   continue
-                              # Remove Calibre's top/bottom navbar tables for clean E-Ink reading
+                              for img in body.find_all("img"):
+                                  src = img.get("src", "")
+                                  if src and not src.startswith(("http://", "https://", "data:", "/")):
+                                      abs_img = os.path.normpath(os.path.abspath(os.path.join(art_dir, src)))
+                                      if os.path.exists(abs_img):
+                                          img["src"] = abs_img
                               for navbar in body.find_all("div", class_=lambda c: c and "calibre_navbar" in c):
                                   navbar.decompose()
-                              # Demote internal headings so they don't collide with our 3-level TOC
                               for h in body.find_all(["h1", "h2", "h3"]):
                                   h.name = "h4"
                               articles.append((art_title, body.decode_contents()))
                           if articles:
                               sections.append((sec_label, articles))
               return sections
-
-          sources = []
-          if os.path.exists("hindu.epub"):
-              sources.append(("The Hindu", "hindu.epub", "src_hindu"))
-          if os.path.exists("ie.epub"):
-              sources.append(("The Indian Express", "ie.epub", "src_ie"))
 
           out = [
               "<!DOCTYPE html><html><head><meta charset='utf-8'>",
@@ -221,18 +272,38 @@ jobs:
               "h1.paper { page-break-before: always; border-bottom: 2px solid #000; padding-bottom: 6px; }",
               "h2.section { page-break-before: always; color: #222; border-bottom: 1px solid #666; }",
               "h3.article { page-break-before: always; margin-top: 0.5em; }",
-              "img { max-width: 100%; height: auto; }",
+              "img { max-width: 100%; height: auto; display: block; margin: 0.6em auto; }",
               "</style></head><body>"
           ]
 
-          for paper_name, epub_file, folder in sources:
-              sections = extract_structured_sections(epub_file, folder)
-              out.append(f"<h1 class='paper'>{html.escape(paper_name)}</h1>")
-              for sec_name, articles in sections:
-                  out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
-                  for art_title, art_html in articles:
-                      out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
-                      out.append(art_html)
+          has_content = False
+
+          if os.path.exists("hindu.epub"):
+              hindu_sections = extract_structured_sections("hindu.epub", "src_hindu")
+              if hindu_sections:
+                  has_content = True
+                  out.append("<h1 class='paper'>The Hindu</h1>")
+                  for sec_name, articles in hindu_sections:
+                      out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
+                      for art_title, art_html in articles:
+                          out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
+                          out.append(art_html)
+
+          if os.path.exists("ie_sections.json"):
+              with open("ie_sections.json") as f:
+                  ie_sections = json.load(f)
+              if ie_sections:
+                  has_content = True
+                  out.append("<h1 class='paper'>The Indian Express</h1>")
+                  for sec_name, articles in ie_sections.items():
+                      out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
+                      for art_title, art_html in articles:
+                          out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
+                          out.append(art_html)
+
+          if not has_content:
+              print("No articles extracted from either source.")
+              exit(1)
 
           out.append("</body></html>")
           with open("combined_digest.html", "w", encoding="utf-8") as f:
