@@ -72,27 +72,33 @@ jobs:
 
           targets = []
           for chunk in chunks[:-1]:
-              chunk = re.split(r'[•\*\u2022]|THE HINDU', chunk)[-1]
-              cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]]+', '', chunk).strip()
+              chunk = re.split(r'[•\*\u2022¢]|THE HINDU', chunk)[-1]
+              cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9]+', '', chunk).strip()
               if len(cleaned) >= 6:
                   targets.append(cleaned.lower())
 
           with open("hindu.recipe", "r") as f:
               code = f.read()
 
-          filter_snippet = f"""                        title = item['articleheadline']
-                          TARGETS = {repr(targets)}
-                          t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()
-                          matched = any(
-                              difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72
-                              or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
-                              for tgt in TARGETS
-                          )
-                          if not matched:
-                              continue"""
+          def inject_filter(match):
+              indent = match.group(1)
+              return (
+                  f"{indent}title = item['articleheadline']\n"
+                  f"{indent}TARGETS = {repr(targets)}\n"
+                  f"{indent}t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()\n"
+                  f"{indent}matched = any(\n"
+                  f"{indent}    difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72\n"
+                  f"{indent}    or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean\n"
+                  f"{indent}    for tgt in TARGETS\n"
+                  f"{indent})\n"
+                  f"{indent}if not matched:\n"
+                  f"{indent}    continue"
+              )
 
           code = code.replace("import re", "import difflib\nimport re", 1)
-          code = code.replace("                        title = item['articleheadline']", filter_snippet, 1)
+          code, count = re.subn(r"^([ \t]*)title = item\['articleheadline'\]", inject_filter, code, count=1, flags=re.MULTILINE)
+          assert count == 1, "Failed to locate articleheadline in hindu.recipe"
+
           with open("hindu.recipe", "w") as f:
               f.write(code)
 
