@@ -25,11 +25,25 @@ jobs:
           echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
 
       - name: Upload to Dropbox
-        uses: Lewuathe/dropbox-github-action@v1.0.3
-        with:
-          dropbox-app-key: ${{ secrets.DROPBOX_APP_KEY }}
-          dropbox-app-secret: ${{ secrets.DROPBOX_APP_SECRET }}
-          dropbox-refresh-token: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
-          source-path: ${{ env.FILE_NAME }}
-          target-path: /Newspaper/${{ env.FILE_NAME }}
-          write-mode: overwrite
+        run: |
+          TOKEN_RESPONSE=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
+            -d grant_type=refresh_token \
+            -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
+            -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}")
+
+          ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+
+          if [ -z "$ACCESS_TOKEN" ]; then
+            echo "Token refresh failed: $TOKEN_RESPONSE"
+            exit 1
+          fi
+
+          UPLOAD_RESPONSE=$(curl -s -X POST https://content.dropboxapi.com/2/files/upload \
+            --header "Authorization: Bearer $ACCESS_TOKEN" \
+            --header "Dropbox-API-Arg: {\"path\": \"/Newspaper/${{ env.FILE_NAME }}\",\"mode\": \"overwrite\",\"autorename\": false}" \
+            --header "Content-Type: application/octet-stream" \
+            --data-binary @"${{ env.FILE_NAME }}")
+
+          echo "Dropbox response: $UPLOAD_RESPONSE"
+          echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
+
