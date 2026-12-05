@@ -21,17 +21,13 @@ jobs:
       - name: Convert The Hindu (Kolkata Edition) to EPUB
         run: |
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
-          FILE_NAME="The_Hindu_Kolkata_$(date +%Y-%m-%d).epub"
+          FILE_NAME="The_Hindu_Kolkata_2026-12-04.epub"
           echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
-          for i in 1 2 3; do
-            ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata && break
-            echo "Attempt $i failed, retrying in 30s..."
-            sleep 30
-          done
-          test -f "$FILE_NAME"
-          
-          
-          
+          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata --recipe-specific-option date:2026-12-04; then
+            echo "Checking response from The Hindu..."
+            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/2026-12-04/th_kolkata/" | head -n 25
+            exit 1
+          fi
 
       - name: Upload to Dropbox
         run: |
@@ -55,3 +51,4 @@ jobs:
 
           echo "Dropbox response: $UPLOAD_RESPONSE"
           echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
+          
