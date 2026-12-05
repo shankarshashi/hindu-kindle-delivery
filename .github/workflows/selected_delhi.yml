@@ -1,13 +1,7 @@
-name: Selected Hindu Articles (Delhi Edition)
+name: Combined Hindu & Indian Express Digest
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: 'Type "image" to filter using /Newspaper/input image, or leave blank for full Delhi edition'
-        required: false
-        default: 'image'
-        type: string
 
 jobs:
   build-and-upload:
@@ -16,112 +10,244 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Calibre and OCR
+      - name: Install Calibre, OCR, and HTML Parsers
         run: |
           sudo apt-get update
-          sudo apt-get install -y calibre tesseract-ocr
+          sudo apt-get install -y calibre tesseract-ocr python3-bs4 python3-lxml
 
-      - name: Download Recommendation Image & Convert EPUB
-        env:
-          RUN_MODE: ${{ inputs.mode }}
+      - name: Fetch Images, Filter Both Newspapers & Build Multi-Level EPUB
         run: |
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
-          DATE_OPT=""
-          EDITION_DATE=$(date +%Y-%m-%d)
+          curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/indian_express.recipe -o indian_express.recipe
 
-          if [ "$RUN_MODE" = "image" ]; then
-            ACCESS_TOKEN=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
-              -d grant_type=refresh_token \
-              -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
-              -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}" \
-              | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+          ACCESS_TOKEN=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
+            -d grant_type=refresh_token \
+            -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
+            -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}" \
+            | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
 
-            LATEST_PATH=$(curl -s -X POST https://api.dropboxapi.com/2/files/list_folder \
-              --header "Authorization: Bearer $ACCESS_TOKEN" \
-              --header "Content-Type: application/json" \
-              --data '{"path": "/Newspaper/input"}' \
-              | python3 -c "import sys, json; entries=[e for e in json.load(sys.stdin).get('entries', []) if e['.tag']=='file']; entries.sort(key=lambda x: x['server_modified'], reverse=True); print(entries[0]['path_lower'] if entries else '')")
+          # Download the 2 most recent images from /Newspaper/input
+          PATHS=$(curl -s -X POST https://api.dropboxapi.com/2/files/list_folder \
+            --header "Authorization: Bearer $ACCESS_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data '{"path": "/Newspaper/input"}' \
+            | python3 -c "import sys, json; entries=[e for e in json.load(sys.stdin).get('entries', []) if e['.tag']=='file']; entries.sort(key=lambda x: x['server_modified'], reverse=True); print('\n'.join(e['path_lower'] for e in entries[:2]))")
 
-            if [ -z "$LATEST_PATH" ]; then
-              echo "No image found in /Newspaper/input"
-              exit 1
-            fi
-
-            curl -s -X POST https://content.dropboxapi.com/2/files/download \
-              --header "Authorization: Bearer $ACCESS_TOKEN" \
-              --header "Dropbox-API-Arg: {\"path\": \"$LATEST_PATH\"}" \
-              -o recommend_img
-
-            tesseract recommend_img ocr_output --psm 6
-            cat ocr_output.txt
-
-            cat << 'EOF' > parse_ocr.py
-          import re, datetime
-
-          with open("ocr_output.txt", "r") as f:
-              raw_text = f.read()
-
-          date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
-          parsed_date = ""
-          if date_match:
-              dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
-              parsed_date = dt.strftime("%Y-%m-%d")
-
-          flat_text = re.sub(r'\s+', ' ', raw_text)
-          chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
-
-          targets = []
-          for chunk in chunks[:-1]:
-              chunk = re.split(r'[•\*\u2022¢]|THE HINDU', chunk)[-1]
-              cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9]+', '', chunk).strip()
-              if len(cleaned) >= 6:
-                  targets.append(cleaned.lower())
-
-          with open("hindu.recipe", "r") as f:
-              code = f.read()
-
-          def inject_filter(match):
-              indent = match.group(1)
-              return (
-                  f"{indent}title = item['articleheadline']\n"
-                  f"{indent}TARGETS = {repr(targets)}\n"
-                  f"{indent}t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()\n"
-                  f"{indent}matched = any(\n"
-                  f"{indent}    difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72\n"
-                  f"{indent}    or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean\n"
-                  f"{indent}    for tgt in TARGETS\n"
-                  f"{indent})\n"
-                  f"{indent}if not matched:\n"
-                  f"{indent}    continue"
-              )
-
-          code = code.replace("import re", "import difflib\nimport re", 1)
-          code, count = re.subn(r"^([ \t]*)title = item\['articleheadline'\]", inject_filter, code, count=1, flags=re.MULTILINE)
-          assert count == 1, "Failed to locate articleheadline in hindu.recipe"
-
-          with open("hindu.recipe", "w") as f:
-              f.write(code)
-
-          print(parsed_date)
-          EOF
-
-            PARSED_DATE=$(python3 parse_ocr.py)
-
-            if [ -n "$PARSED_DATE" ]; then
-              EDITION_DATE="$PARSED_DATE"
-              DATE_OPT="--recipe-specific-option date:$EDITION_DATE"
-            fi
-            FILE_NAME="The_Hindu_Delhi_Selected_${EDITION_DATE}.epub"
-          else
-            FILE_NAME="The_Hindu_Delhi_${EDITION_DATE}.epub"
-          fi
-
-          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
-          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:delhi $DATE_OPT; then
-            echo "Checking response from The Hindu..."
-            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/${EDITION_DATE}/th_delhi/" | head -n 25
+          if [ -z "$PATHS" ]; then
+            echo "No images found in /Newspaper/input"
             exit 1
           fi
+
+          IDX=1
+          while IFS= read -r IMG_PATH; do
+            [ -z "$IMG_PATH" ] && continue
+            curl -s -X POST https://content.dropboxapi.com/2/files/download \
+              --header "Authorization: Bearer $ACCESS_TOKEN" \
+              --header "Dropbox-API-Arg: {\"path\": \"$IMG_PATH\"}" \
+              -o "img_${IDX}"
+            tesseract "img_${IDX}" "ocr_${IDX}" --psm 6
+            echo "=== OCR Output $IDX ==="
+            cat "ocr_${IDX}.txt"
+            IDX=$((IDX + 1))
+          done <<< "$PATHS"
+
+          cat << 'EOF' > prepare_recipes.py
+          import glob, re, datetime
+
+          hindu_targets, ie_targets = [], []
+          edition_date = datetime.date.today().strftime("%Y-%m-%d")
+
+          for ocr_file in sorted(glob.glob("ocr_*.txt")):
+              with open(ocr_file, "r") as f:
+                  raw_text = f.read()
+
+              date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
+              if date_match:
+                  dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
+                  edition_date = dt.strftime("%Y-%m-%d")
+
+              header_area = raw_text[:350].upper()
+              is_ie = "INDIAN EXPRESS" in header_area
+
+              flat_text = re.sub(r'\s+', ' ', raw_text)
+              chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
+
+              targets = []
+              for chunk in chunks[:-1]:
+                  chunk = re.split(r'[•\*\u2022¢]|THE HINDU|INDIAN EXPRESS', chunk, flags=re.IGNORECASE)[-1]
+                  cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9]+', '', chunk).strip()
+                  if len(cleaned) >= 6:
+                      targets.append(cleaned.lower())
+
+              if is_ie:
+                  ie_targets.extend(targets)
+              else:
+                  hindu_targets.extend(targets)
+
+          print(f"EDITION_DATE={edition_date}")
+          print(f"HINDU_COUNT={len(hindu_targets)}")
+          print(f"IE_COUNT={len(ie_targets)}")
+
+          if hindu_targets:
+              with open("hindu.recipe", "r") as f:
+                  code = f.read()
+
+              def inject_hindu(match):
+                  indent = match.group(1)
+                  return (
+                      f"{indent}title = item['articleheadline']\n"
+                      f"{indent}TARGETS = {repr(hindu_targets)}\n"
+                      f"{indent}t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()\n"
+                      f"{indent}matched = any(\n"
+                      f"{indent}    difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72\n"
+                      f"{indent}    or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean\n"
+                      f"{indent}    for tgt in TARGETS\n"
+                      f"{indent})\n"
+                      f"{indent}if not matched:\n"
+                      f"{indent}    continue"
+                  )
+
+              code = code.replace("import re", "import difflib\nimport re", 1)
+              code, cnt = re.subn(r"^([ \t]*)title = item\['articleheadline'\]", inject_hindu, code, count=1, flags=re.MULTILINE)
+              assert cnt == 1, "Could not patch hindu.recipe"
+              with open("hindu.recipe", "w") as f:
+                  f.write(code)
+
+          if ie_targets:
+              with open("indian_express.recipe", "r") as f:
+                  ie_code = f.read()
+
+              filter_method = f"""
+              def parse_feeds(self):
+                  feeds = super().parse_feeds()
+                  import difflib, re
+                  TARGETS = {repr(ie_targets)}
+                  for feed in feeds:
+                      kept = []
+                      for art in feed.articles:
+                          t_clean = re.sub(r'[^a-z0-9\\s]', '', art.title.lower()).strip()
+                          if any(
+                              difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.70
+                              or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
+                              for tgt in TARGETS
+                          ):
+                              kept.append(art)
+                      feed.articles = kept
+                  return [f for f in feeds if f.articles]
+          """
+              ie_code = ie_code.rstrip() + "\n" + filter_method + "\n"
+              with open("indian_express.recipe", "w") as f:
+                  f.write(ie_code)
+          EOF
+
+          eval "$(python3 prepare_recipes.py)"
+          FILE_NAME="Vajiram_Daily_Digest_${EDITION_DATE}.epub"
+          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
+
+          if [ "$HINDU_COUNT" -gt 0 ]; then
+            ebook-convert hindu.recipe hindu.epub --recipe-specific-option location:delhi --recipe-specific-option date:$EDITION_DATE || true
+          fi
+
+          if [ "$IE_COUNT" -gt 0 ]; then
+            ebook-convert indian_express.recipe ie.epub || true
+          fi
+
+          if [ ! -f hindu.epub ] && [ ! -f ie.epub ]; then
+            echo "Neither newspaper produced an EPUB."
+            exit 1
+          fi
+
+          cat << 'EOF' > merge_multilevel.py
+          import zipfile, os, html
+          from bs4 import BeautifulSoup
+
+          def extract_structured_sections(epub_path, extract_dir):
+              with zipfile.ZipFile(epub_path, "r") as zf:
+                  zf.extractall(extract_dir)
+
+              ncx_path = None
+              for root, _, files in os.walk(extract_dir):
+                  for fn in files:
+                      if fn.endswith(".ncx"):
+                          ncx_path = os.path.join(root, fn)
+                          break
+
+              sections = []
+              if ncx_path:
+                  with open(ncx_path, "r", encoding="utf-8", errors="ignore") as f:
+                      ncx = BeautifulSoup(f.read(), "xml")
+                  ncx_dir = os.path.dirname(ncx_path)
+                  nav_map = ncx.find("navMap")
+                  if nav_map:
+                      for sec_nav in nav_map.find_all("navPoint", recursive=False):
+                          sec_label = sec_nav.find("navLabel").get_text(strip=True) if sec_nav.find("navLabel") else "General"
+                          articles = []
+                          art_points = sec_nav.find_all("navPoint", recursive=False) or [sec_nav]
+                          for ap in art_points:
+                              art_title = ap.find("navLabel").get_text(strip=True) if ap.find("navLabel") else "Article"
+                              content_tag = ap.find("content")
+                              if not content_tag or not content_tag.get("src"):
+                                  continue
+                              src_file = content_tag["src"].split("#")[0]
+                              full_src = os.path.normpath(os.path.join(ncx_dir, src_file))
+                              if not os.path.exists(full_src):
+                                  continue
+                              with open(full_src, "r", encoding="utf-8", errors="ignore") as af:
+                                  art_soup = BeautifulSoup(af.read(), "lxml")
+                              body = art_soup.find("body")
+                              if not body:
+                                  continue
+                              # Remove Calibre's top/bottom navbar tables for clean E-Ink reading
+                              for navbar in body.find_all("div", class_=lambda c: c and "calibre_navbar" in c):
+                                  navbar.decompose()
+                              # Demote internal headings so they don't collide with our 3-level TOC
+                              for h in body.find_all(["h1", "h2", "h3"]):
+                                  h.name = "h4"
+                              articles.append((art_title, body.decode_contents()))
+                          if articles:
+                              sections.append((sec_label, articles))
+              return sections
+
+          sources = []
+          if os.path.exists("hindu.epub"):
+              sources.append(("The Hindu", "hindu.epub", "src_hindu"))
+          if os.path.exists("ie.epub"):
+              sources.append(("The Indian Express", "ie.epub", "src_ie"))
+
+          out = [
+              "<!DOCTYPE html><html><head><meta charset='utf-8'>",
+              "<style>",
+              "body { font-family: serif; line-height: 1.5; }",
+              "h1.paper { page-break-before: always; border-bottom: 2px solid #000; padding-bottom: 6px; }",
+              "h2.section { page-break-before: always; color: #222; border-bottom: 1px solid #666; }",
+              "h3.article { page-break-before: always; margin-top: 0.5em; }",
+              "img { max-width: 100%; height: auto; }",
+              "</style></head><body>"
+          ]
+
+          for paper_name, epub_file, folder in sources:
+              sections = extract_structured_sections(epub_file, folder)
+              out.append(f"<h1 class='paper'>{html.escape(paper_name)}</h1>")
+              for sec_name, articles in sections:
+                  out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
+                  for art_title, art_html in articles:
+                      out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
+                      out.append(art_html)
+
+          out.append("</body></html>")
+          with open("combined_digest.html", "w", encoding="utf-8") as f:
+              f.write("\n".join(out))
+          EOF
+
+          python3 merge_multilevel.py
+
+          ebook-convert combined_digest.html "$FILE_NAME" \
+            --title "The Hindu & Indian Express (${EDITION_DATE})" \
+            --authors "Vajiram & Ravi Digest" \
+            --level1-toc "//h:h1" \
+            --level2-toc "//h:h2" \
+            --level3-toc "//h:h3" \
+            --max-toc-links 0
 
       - name: Upload to Dropbox
         run: |
