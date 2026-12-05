@@ -1,0 +1,142 @@
+name: Selected Hindu Articles (Delhi Edition)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Type "image" to filter using /Newspaper/input image, or leave blank for full Delhi edition'
+        required: false
+        default: 'image'
+        type: string
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Calibre and OCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y calibre tesseract-ocr
+
+      - name: Download Recommendation Image & Convert EPUB
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
+          DATE_OPT=""
+          EDITION_DATE=$(date +%Y-%m-%d)
+
+          if [ "$RUN_MODE" = "image" ]; then
+            ACCESS_TOKEN=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
+              -d grant_type=refresh_token \
+              -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
+              -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}" \
+              | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+
+            LATEST_PATH=$(curl -s -X POST https://api.dropboxapi.com/2/files/list_folder \
+              --header "Authorization: Bearer $ACCESS_TOKEN" \
+              --header "Content-Type: application/json" \
+              --data '{"path": "/Newspaper/input"}' \
+              | python3 -c "import sys, json; entries=[e for e in json.load(sys.stdin).get('entries', []) if e['.tag']=='file']; entries.sort(key=lambda x: x['server_modified'], reverse=True); print(entries[0]['path_lower'] if entries else '')")
+
+            if [ -z "$LATEST_PATH" ]; then
+              echo "No image found in /Newspaper/input"
+              exit 1
+            fi
+
+            curl -s -X POST https://content.dropboxapi.com/2/files/download \
+              --header "Authorization: Bearer $ACCESS_TOKEN" \
+              --header "Dropbox-API-Arg: {\"path\": \"$LATEST_PATH\"}" \
+              -o recommend_img
+
+            tesseract recommend_img ocr_output --psm 6
+            cat ocr_output.txt
+
+            PARSED_DATE=$(python3 - << 'EOF'
+            import re, datetime
+
+            with open("ocr_output.txt", "r") as f:
+                raw_text = f.read()
+
+            # Extract date from top-right badge (e.g., "04 DEC 2026")
+            date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
+            parsed_date = ""
+            if date_match:
+                dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
+                parsed_date = dt.strftime("%Y-%m-%d")
+
+            # Flatten newlines and split cleanly at ": Page <number>"
+            flat_text = re.sub(r'\s+', ' ', raw_text)
+            chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
+
+            targets = []
+            for chunk in chunks[:-1]:
+                chunk = re.split(r'[•\*\u2022]|THE HINDU', chunk)[-1]
+                cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]]+', '', chunk).strip()
+                if len(cleaned) >= 6:
+                    targets.append(cleaned.lower())
+
+            with open("hindu.recipe", "r") as f:
+                code = f.read()
+
+            filter_snippet = f"""                        title = item['articleheadline']
+                            TARGETS = {repr(targets)}
+                            t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()
+                            matched = any(
+                                difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72
+                                or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
+                                for tgt in TARGETS
+                            )
+                            if not matched:
+                                continue"""
+
+            code = code.replace("import re", "import difflib\nimport re", 1)
+            code = code.replace("                        title = item['articleheadline']", filter_snippet, 1)
+            with open("hindu.recipe", "w") as f:
+                f.write(code)
+
+            print(parsed_date)
+            EOF
+            )
+
+            if [ -n "$PARSED_DATE" ]; then
+              EDITION_DATE="$PARSED_DATE"
+              DATE_OPT="--recipe-specific-option date:$EDITION_DATE"
+            fi
+            FILE_NAME="The_Hindu_Delhi_Selected_${EDITION_DATE}.epub"
+          else
+            FILE_NAME="The_Hindu_Delhi_${EDITION_DATE}.epub"
+          fi
+
+          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
+          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:delhi $DATE_OPT; then
+            echo "Checking response from The Hindu..."
+            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/${EDITION_DATE}/th_delhi/" | head -n 25
+            exit 1
+          fi
+
+      - name: Upload to Dropbox
+        run: |
+          TOKEN_RESPONSE=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
+            -d grant_type=refresh_token \
+            -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
+            -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}")
+
+          ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+
+          if [ -z "$ACCESS_TOKEN" ]; then
+            echo "Token refresh failed: $TOKEN_RESPONSE"
+            exit 1
+          fi
+
+          UPLOAD_RESPONSE=$(curl -s -X POST https://content.dropboxapi.com/2/files/upload \
+            --header "Authorization: Bearer $ACCESS_TOKEN" \
+            --header "Dropbox-API-Arg: {\"path\": \"/Newspaper/${{ env.FILE_NAME }}\",\"mode\": \"overwrite\",\"autorename\": false}" \
+            --header "Content-Type: application/octet-stream" \
+            --data-binary @"${{ env.FILE_NAME }}")
+
+          echo "Dropbox response: $UPLOAD_RESPONSE"
+          echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
