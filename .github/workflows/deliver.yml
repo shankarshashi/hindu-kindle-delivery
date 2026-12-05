@@ -21,11 +21,11 @@ jobs:
       - name: Convert The Hindu (Kolkata Edition) to EPUB
         run: |
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
-          FILE_NAME="The_Hindu_Kolkata_2026-12-04.epub"
+          FILE_NAME="The_Hindu_Kolkata_$(date +%Y-%m-%d).epub"
           echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
-          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata --recipe-specific-option date:2026-12-04; then
+          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata; then
             echo "Checking response from The Hindu..."
-            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/2026-12-04/th_kolkata/" | head -n 25
+            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/$(date +%Y-%m-%d)/th_kolkata/" | head -n 25
             exit 1
           fi
 
