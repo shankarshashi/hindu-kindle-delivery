@@ -55,52 +55,51 @@ jobs:
             tesseract recommend_img ocr_output --psm 6
             cat ocr_output.txt
 
-            PARSED_DATE=$(python3 - << 'EOF'
-            import re, datetime
+            cat << 'EOF' > parse_ocr.py
+          import re, datetime
 
-            with open("ocr_output.txt", "r") as f:
-                raw_text = f.read()
+          with open("ocr_output.txt", "r") as f:
+              raw_text = f.read()
 
-            # Extract date from top-right badge (e.g., "04 DEC 2026")
-            date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
-            parsed_date = ""
-            if date_match:
-                dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
-                parsed_date = dt.strftime("%Y-%m-%d")
+          date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
+          parsed_date = ""
+          if date_match:
+              dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
+              parsed_date = dt.strftime("%Y-%m-%d")
 
-            # Flatten newlines and split cleanly at ": Page <number>"
-            flat_text = re.sub(r'\s+', ' ', raw_text)
-            chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
+          flat_text = re.sub(r'\s+', ' ', raw_text)
+          chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
 
-            targets = []
-            for chunk in chunks[:-1]:
-                chunk = re.split(r'[•\*\u2022]|THE HINDU', chunk)[-1]
-                cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]]+', '', chunk).strip()
-                if len(cleaned) >= 6:
-                    targets.append(cleaned.lower())
+          targets = []
+          for chunk in chunks[:-1]:
+              chunk = re.split(r'[•\*\u2022]|THE HINDU', chunk)[-1]
+              cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]]+', '', chunk).strip()
+              if len(cleaned) >= 6:
+                  targets.append(cleaned.lower())
 
-            with open("hindu.recipe", "r") as f:
-                code = f.read()
+          with open("hindu.recipe", "r") as f:
+              code = f.read()
 
-            filter_snippet = f"""                        title = item['articleheadline']
-                            TARGETS = {repr(targets)}
-                            t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()
-                            matched = any(
-                                difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72
-                                or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
-                                for tgt in TARGETS
-                            )
-                            if not matched:
-                                continue"""
+          filter_snippet = f"""                        title = item['articleheadline']
+                          TARGETS = {repr(targets)}
+                          t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()
+                          matched = any(
+                              difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72
+                              or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean
+                              for tgt in TARGETS
+                          )
+                          if not matched:
+                              continue"""
 
-            code = code.replace("import re", "import difflib\nimport re", 1)
-            code = code.replace("                        title = item['articleheadline']", filter_snippet, 1)
-            with open("hindu.recipe", "w") as f:
-                f.write(code)
+          code = code.replace("import re", "import difflib\nimport re", 1)
+          code = code.replace("                        title = item['articleheadline']", filter_snippet, 1)
+          with open("hindu.recipe", "w") as f:
+              f.write(code)
 
-            print(parsed_date)
-            EOF
-            )
+          print(parsed_date)
+          EOF
+
+            PARSED_DATE=$(python3 parse_ocr.py)
 
             if [ -n "$PARSED_DATE" ]; then
               EDITION_DATE="$PARSED_DATE"
@@ -140,3 +139,4 @@ jobs:
 
           echo "Dropbox response: $UPLOAD_RESPONSE"
           echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
+          
