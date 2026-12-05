@@ -18,11 +18,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y calibre
 
-      - name: Convert The Hindu Recipe to EPUB
+      - name: Convert The Hindu (Kolkata Edition) to EPUB
         run: |
-          FILE_NAME="The_Hindu_$(date +%Y-%m-%d).epub"
-          ebook-convert hindu.recipe "$FILE_NAME"
+          FILE_NAME="The_Hindu_Kolkata_$(date +%Y-%m-%d).epub"
           echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
+          for i in 1 2 3; do
+            ebook-convert the_hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata && break
+            echo "Attempt $i failed, retrying in 30s..."
+            sleep 30
+          done
+          test -f "$FILE_NAME"
 
       - name: Upload to Dropbox
         run: |
@@ -46,4 +51,3 @@ jobs:
 
           echo "Dropbox response: $UPLOAD_RESPONSE"
           echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
-
