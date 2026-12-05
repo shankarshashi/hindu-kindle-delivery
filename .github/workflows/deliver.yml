@@ -20,6 +20,7 @@ jobs:
 
       - name: Convert The Hindu (Kolkata Edition) to EPUB
         run: |
+          curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/the_hindu.recipe -o the_hindu.recipe
           FILE_NAME="The_Hindu_Kolkata_$(date +%Y-%m-%d).epub"
           echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
           for i in 1 2 3; do
@@ -28,6 +29,7 @@ jobs:
             sleep 30
           done
           test -f "$FILE_NAME"
+          
 
       - name: Upload to Dropbox
         run: |
