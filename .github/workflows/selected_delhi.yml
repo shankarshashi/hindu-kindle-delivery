@@ -10,11 +10,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Calibre, OCR, and Scraping Tools
+      - name: Install Calibre, OCR, and Isolated Scraping Venv
         run: |
           sudo apt-get update
-          sudo apt-get install -y calibre tesseract-ocr python3-bs4 python3-lxml python3-requests
-          pip install --break-system-packages trafilatura curl_cffi
+          sudo apt-get install -y calibre tesseract-ocr python3-venv python3-bs4 python3-lxml
+          python3 -m venv .venv
+          .venv/bin/pip install trafilatura curl_cffi beautifulsoup4 lxml
 
       - name: Fetch Images, Filter Both Newspapers & Build Multi-Level EPUB
         run: |
@@ -74,7 +75,9 @@ jobs:
               targets = []
               for chunk in chunks[:-1]:
                   chunk = re.split(r'[•\*\u2022¢]|THE HINDU|INDIAN EXPRESS', chunk, flags=re.IGNORECASE)[-1]
-                  cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9]+', '', chunk).strip()
+                  # Strip leading bullet OCR artifacts like "e ", "| ", "_ ", "= "
+                  cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9|+=©]+', '', chunk).strip()
+                  cleaned = re.sub(r'^[eE]\s+(?=[A-Z])', '', cleaned).strip()
                   if len(cleaned) >= 6:
                       targets.append(cleaned)
 
@@ -125,7 +128,7 @@ jobs:
           fi
 
           cat << 'EOF' > fetch_ie.py
-          import os, json, re, time, urllib.parse, trafilatura
+          import os, json, re, time, difflib, trafilatura
           from curl_cffi import requests as cffi_requests
           from bs4 import BeautifulSoup
 
@@ -137,52 +140,86 @@ jobs:
 
           os.makedirs("ie_images", exist_ok=True)
           session = cffi_requests.Session(impersonate="chrome")
+
+          # Build a catalog of recent Indian Express URLs + headlines from sitemaps & today's paper
+          catalog = []
+          index_sources = [
+              "https://indianexpress.com/news-sitemap.xml",
+              "https://indianexpress.com/todays-paper/",
+              "https://indianexpress.com/section/opinion/",
+              "https://indianexpress.com/section/explained/",
+              "https://indianexpress.com/section/india/",
+              "https://indianexpress.com/section/business/",
+              "https://indianexpress.com/section/world/"
+          ]
+
+          for src_url in index_sources:
+              try:
+                  resp = session.get(src_url, timeout=20)
+                  if resp.status_code != 200:
+                      print(f"IE index status {resp.status_code} for {src_url}")
+                      continue
+                  if src_url.endswith(".xml"):
+                      xsoup = BeautifulSoup(resp.text, "xml")
+                      for url_tag in xsoup.find_all("url"):
+                          loc = url_tag.find("loc")
+                          ntitle = url_tag.find("news:title") or url_tag.find("title")
+                          if loc and ntitle:
+                              catalog.append((ntitle.get_text(strip=True), loc.get_text(strip=True)))
+                  else:
+                      hsoup = BeautifulSoup(resp.text, "lxml")
+                      for a in hsoup.find_all("a", href=True):
+                          href = a["href"]
+                          txt = a.get_text(" ", strip=True)
+                          if "indianexpress.com/article/" in href and len(txt) >= 15:
+                              catalog.append((txt, href))
+              except Exception as e:
+                  print(f"IE index error for {src_url}: {e}")
+
+          print(f"IE catalog size: {len(catalog)} articles")
           sections = {}
 
-          for idx, headline in enumerate(targets, 1):
-              article_url = None
-              try:
-                  ddg_resp = session.post(
-                      "https://html.duckduckgo.com/html/",
-                      data={"q": f'site:indianexpress.com/article {headline}'},
-                      timeout=15
-                  )
-                  ddg_soup = BeautifulSoup(ddg_resp.text, "lxml")
-                  for a in ddg_soup.select("a.result__a"):
-                      href = a.get("href", "")
-                      if "uddg=" in href:
-                          parsed_q = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                          candidate = parsed_q.get("uddg", [""])[0]
-                      else:
-                          candidate = href
-                      if "indianexpress.com/article/" in candidate:
-                          article_url = candidate
-                          break
-              except Exception as e:
-                  print(f"Search error for '{headline}': {e}")
+          def norm(s):
+              return re.sub(r'[^a-z0-9\s]', '', s.lower()).strip()
 
-              if not article_url:
-                  print(f"IE Not found: {headline}")
+          for idx, headline in enumerate(targets, 1):
+              t_norm = norm(headline)
+              best_url, best_title, best_score = None, headline, 0.0
+
+              for cat_title, cat_url in catalog:
+                  c_norm = norm(cat_title)
+                  score = difflib.SequenceMatcher(None, t_norm, c_norm).ratio()
+                  if t_norm in c_norm or c_norm in t_norm:
+                      score = max(score, 0.88)
+                  # Also match against URL slug words
+                  slug = norm(cat_url.rstrip("/").split("/")[-1].replace("-", " "))
+                  slug_score = difflib.SequenceMatcher(None, t_norm, slug).ratio()
+                  score = max(score, slug_score)
+                  if score > best_score:
+                      best_score = score
+                      best_url = cat_url
+                      best_title = cat_title
+
+              if not best_url or best_score < 0.62:
+                  print(f"IE Not found (best {best_score:.2f}): {headline}")
                   continue
 
+              print(f"IE Matched ({best_score:.2f}): {headline} -> {best_url}")
               try:
-                  art_resp = session.get(article_url, timeout=20)
+                  art_resp = session.get(best_url, timeout=20)
                   page_html = art_resp.text
               except Exception as e:
-                  print(f"Fetch error for '{article_url}': {e}")
+                  print(f"Fetch error for '{best_url}': {e}")
                   continue
 
               extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
               if not extracted_xml:
-                  print(f"IE Extraction empty: {headline}")
                   continue
 
               xsoup = BeautifulSoup(extracted_xml, "xml")
               paras = [f"<p>{p.get_text()}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
               if not paras:
                   continue
-
-              print(f"IE Matched: {headline} -> {article_url}")
 
               img_html = ""
               page_soup = BeautifulSoup(page_html, "lxml")
@@ -198,16 +235,16 @@ jobs:
                   except Exception:
                       pass
 
-              sec_match = re.search(r'indianexpress\.com/article/([^/]+)/', article_url)
+              sec_match = re.search(r'indianexpress\.com/article/([^/]+)/', best_url)
               sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
               sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
-              time.sleep(1.5)
+              time.sleep(0.8)
 
           with open("ie_sections.json", "w") as f:
               json.dump(sections, f)
           EOF
 
-          python3 fetch_ie.py
+          .venv/bin/python fetch_ie.py
 
           cat << 'EOF' > merge_multilevel.py
           import zipfile, os, html, json
