@@ -153,17 +153,11 @@ if hindu_targets:
         "--recipe-specific-option", f"date:{edition_date}"
     ], check=False)
 
-# 3. Fetch Indian Express articles via Bing News RSS + clean curl_cffi Chrome session
+# 3. Fetch Indian Express articles via Bing News RSS + Google AMP Cache / curl_cffi / Wayback
 ie_sections = {}
 if ie_targets:
     os.makedirs("ie_images", exist_ok=True)
-    # Default chrome impersonation without custom header overrides preserves CloudFront-compatible TLS/HTTP2 fingerprint
     cffi_sess = cffi_requests.Session(impersonate="chrome")
-    try:
-        cffi_sess.get("https://indianexpress.com/news-sitemap.xml", timeout=20)
-    except Exception:
-        pass
-
     web_sess = requests.Session()
     web_sess.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -221,6 +215,77 @@ if ie_targets:
                 break
         return best_url, best_score
 
+    def parse_article_html(page_html, idx):
+        if not page_html or len(page_html) < 2500 or "Request blocked" in page_html[:2000]:
+            return ""
+        paras = []
+        extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
+        if extracted_xml:
+            xsoup = BeautifulSoup(extracted_xml, "xml")
+            paras = [f"<p>{html.escape(p.get_text())}</p>" for p in xsoup.find_all("p") if len(p.get_text(strip=True)) > 25]
+
+        psoup = BeautifulSoup(page_html, "lxml")
+        if len(paras) < 2:
+            container = (
+                psoup.find("div", id="pcl-full-content")
+                or psoup.find("div", class_="story_details")
+                or psoup.find("article")
+            )
+            if container:
+                paras = [f"<p>{html.escape(p.get_text(' ', strip=True))}</p>" for p in container.find_all("p") if len(p.get_text(strip=True)) > 25]
+
+        if len(paras) < 2:
+            return ""
+
+        img_html = ""
+        og_img = psoup.find("meta", property="og:image")
+        if og_img and og_img.get("content"):
+            try:
+                ir = web_sess.get(og_img["content"], timeout=15)
+                if ir.status_code == 200 and len(ir.content) > 2000:
+                    ipath = os.path.abspath(f"ie_images/ie_{idx}.jpg")
+                    with open(ipath, "wb") as imf:
+                        imf.write(ir.content)
+                    img_html = f'<p><img src="{ipath}" /></p>'
+            except Exception:
+                pass
+        return img_html + "\n".join(paras)
+
+    def fetch_ie_body(best_url, idx):
+        stripped = best_url.replace("https://", "").rstrip("/")
+        candidates = [
+            f"https://indianexpress-com.cdn.ampproject.org/v/s/{stripped}/lite/?amp_js_v=0.1",
+            f"https://indianexpress-com.cdn.ampproject.org/v/s/{stripped}/?amp_js_v=0.1",
+            best_url,
+            f"{best_url.rstrip('/')}/lite/",
+        ]
+        for cand in candidates:
+            try:
+                sess = web_sess if "cdn.ampproject.org" in cand else cffi_sess
+                r = sess.get(cand, timeout=20)
+                print(f"  Tried {cand} -> HTTP {r.status_code} ({len(r.text)} chars)")
+                if r.status_code == 200:
+                    body = parse_article_html(r.text, idx)
+                    if body:
+                        return body
+            except Exception as e:
+                print(f"  Fetch err {cand}: {e}")
+
+        # Fallback: Wayback Machine snapshot
+        try:
+            wb = web_sess.get(f"https://archive.org/wayback/available?url={urllib.parse.quote(best_url)}", timeout=15).json()
+            snap = wb.get("archived_snapshots", {}).get("closest", {})
+            if snap.get("available") and snap.get("url"):
+                wr = web_sess.get(snap["url"], timeout=25)
+                body = parse_article_html(wr.text, idx)
+                if body:
+                    print(f"  Recovered from Wayback: {snap['url']}")
+                    return body
+        except Exception as e:
+            print(f"  Wayback err: {e}")
+
+        return ""
+
     for idx, headline in enumerate(ie_targets, 1):
         best_url, best_score = find_ie_url(headline)
         if not best_url or best_score < 0.40:
@@ -228,43 +293,15 @@ if ie_targets:
             continue
 
         print(f"IE Matched ({best_score:.2f}): {headline} -> {best_url}")
-        try:
-            art_resp = cffi_sess.get(best_url, timeout=20)
-            print(f"  HTTP {art_resp.status_code} ({len(art_resp.text)} chars)")
-            if art_resp.status_code != 200 or "Request blocked" in art_resp.text:
-                continue
-            page_html = art_resp.text
-        except Exception as e:
-            print(f"  Fetch error for '{best_url}': {e}")
-            continue
-
-        extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
-        if not extracted_xml:
-            continue
-
-        xsoup = BeautifulSoup(extracted_xml, "xml")
-        paras = [f"<p>{html.escape(p.get_text())}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
-        if not paras:
-            continue
-
-        img_html = ""
-        page_soup = BeautifulSoup(page_html, "lxml")
-        og_img = page_soup.find("meta", property="og:image")
-        if og_img and og_img.get("content"):
-            try:
-                img_resp = cffi_sess.get(og_img["content"], timeout=15)
-                if img_resp.status_code == 200 and len(img_resp.content) > 2000:
-                    img_path = os.path.abspath(f"ie_images/ie_{idx}.jpg")
-                    with open(img_path, "wb") as imf:
-                        imf.write(img_resp.content)
-                    img_html = f'<p><img src="{img_path}" /></p>'
-            except Exception:
-                pass
+        body_html = fetch_ie_body(best_url, idx)
+        if not body_html:
+            # Keep headline + direct link in EPUB if CloudFront blocked full body extraction
+            body_html = f'<p><em>Full text blocked by CloudFront on runner IP. Read online:</em> <a href="{html.escape(best_url)}">{html.escape(best_url)}</a></p>'
 
         sec_match = re.search(r"indianexpress\.com/article/([^/]+)/", best_url)
         sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
-        ie_sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
-        time.sleep(0.6)
+        ie_sections.setdefault(sec_name, []).append((headline, body_html))
+        time.sleep(0.5)
 
 # 4. Merge into 3-level HTML (Newspaper -> Section -> Article) with inline images
 def extract_structured_sections(epub_path, extract_dir):
@@ -403,3 +440,4 @@ if access_token:
             timeout=60
         ).json()
     print("Dropbox upload response ID:", dbx_up.get("id", dbx_up))
+    
