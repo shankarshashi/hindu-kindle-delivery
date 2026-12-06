@@ -1,10 +1,13 @@
-name: Combined Hindu & Indian Express Digest
+name: Telegram Vajiram Digest (Hindu & Indian Express)
 
 on:
   workflow_dispatch:
+  schedule:
+    # Optional: runs automatically at 09:30 AM IST (04:00 UTC) every day
+    - cron: '0 4 * * *'
 
 jobs:
-  build-and-upload:
+  build-and-deliver:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -15,41 +18,72 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y calibre tesseract-ocr python3-venv python3-bs4 python3-lxml
           python3 -m venv .venv
-          .venv/bin/pip install trafilatura curl_cffi beautifulsoup4 lxml
+          .venv/bin/pip install trafilatura curl_cffi beautifulsoup4 lxml requests
 
-      - name: Fetch Images, Filter Both Newspapers & Build Multi-Level EPUB
+      - name: Fetch #ToBeReadVajiram Images from Telegram & Build Multi-Level EPUB
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
 
-          ACCESS_TOKEN=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
-            -d grant_type=refresh_token \
-            -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
-            -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}" \
-            | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+          cat << 'EOF' > fetch_tg_images.py
+          import os, sys, requests
 
-          PATHS=$(curl -s -X POST https://api.dropboxapi.com/2/files/list_folder \
-            --header "Authorization: Bearer $ACCESS_TOKEN" \
-            --header "Content-Type: application/json" \
-            --data '{"path": "/Newspaper/input"}' \
-            | python3 -c "import sys, json; entries=[e for e in json.load(sys.stdin).get('entries', []) if e['.tag']=='file']; entries.sort(key=lambda x: x['server_modified'], reverse=True); print('\n'.join(e['path_lower'] for e in entries[:2]))")
+          token = os.environ["TG_TOKEN"].strip()
+          target_chat = str(os.environ["TG_CHAT_ID"]).strip()
+          base_url = f"https://api.telegram.org/bot{token}"
 
-          if [ -z "$PATHS" ]; then
-            echo "No images found in /Newspaper/input"
-            exit 1
-          fi
+          resp = requests.get(f"{base_url}/getUpdates", params={"limit": 100}, timeout=20).json()
+          if not resp.get("ok"):
+              print("Telegram getUpdates failed:", resp)
+              sys.exit(1)
 
-          IDX=1
-          while IFS= read -r IMG_PATH; do
-            [ -z "$IMG_PATH" ] && continue
-            curl -s -X POST https://content.dropboxapi.com/2/files/download \
-              --header "Authorization: Bearer $ACCESS_TOKEN" \
-              --header "Dropbox-API-Arg: {\"path\": \"$IMG_PATH\"}" \
-              -o "img_${IDX}"
-            tesseract "img_${IDX}" "ocr_${IDX}" --psm 6
-            echo "=== OCR Output $IDX ==="
-            cat "ocr_${IDX}.txt"
-            IDX=$((IDX + 1))
-          done <<< "$PATHS"
+          updates = resp.get("result", [])
+          tagged_photos = []
+          fallback_photos = []
+
+          for upd in updates:
+              msg = upd.get("message") or upd.get("channel_post")
+              if not msg or not msg.get("photo"):
+                  continue
+              chat_id = str(msg.get("chat", {}).get("id", ""))
+              if chat_id != target_chat and not upd.get("channel_post"):
+                  continue
+
+              caption = (msg.get("caption") or "").lower()
+              # Highest resolution photo is always the last element in msg["photo"]
+              best_photo = msg["photo"][-1]["file_id"]
+              msg_date = msg.get("date", 0)
+
+              if "#tobereadvajiram" in caption:
+                  tagged_photos.append((msg_date, best_photo))
+              fallback_photos.append((msg_date, best_photo))
+
+          # Prefer the 2 newest photos tagged #ToBeReadVajiram; otherwise take the 2 newest forwarded photos
+          selected = tagged_photos[-2:] if len(tagged_photos) >= 1 else fallback_photos[-2:]
+          if not selected:
+              print("No photos found in Telegram bot updates. Forward the Vajiram images to your bot first.")
+              sys.exit(1)
+
+          for idx, (_, file_id) in enumerate(selected, 1):
+              f_info = requests.get(f"{base_url}/getFile", params={"file_id": file_id}, timeout=20).json()
+              file_path = f_info["result"]["file_path"]
+              img_bytes = requests.get(f"https://api.telegram.org/file/bot{token}/{file_path}", timeout=30).content
+              with open(f"img_{idx}", "wb") as out_f:
+                  out_f.write(img_bytes)
+              print(f"Downloaded Telegram image {idx} ({len(img_bytes)} bytes)")
+          EOF
+
+          .venv/bin/python fetch_tg_images.py
+
+          for IMG in img_*; do
+            [ -f "$IMG" ] || continue
+            NUM="${IMG#img_}"
+            tesseract "$IMG" "ocr_${NUM}" --psm 6
+            echo "=== OCR Output $NUM ==="
+            cat "ocr_${NUM}.txt"
+          done
 
           cat << 'EOF' > prepare_recipes.py
           import glob, re, json, datetime
@@ -248,7 +282,6 @@ jobs:
                       best_score = score
                       best_url = cat_url
 
-              # Fallback: query Indian Express internal search page if sitemap/section match is weak
               if not best_url or best_score < 0.50:
                   try:
                       search_q = urllib.parse.quote_plus(" ".join(list(t_kw)[:5]) or headline)
@@ -393,30 +426,4 @@ jobs:
                           out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
                           out.append(art_html)
 
-          if os.path.exists("ie_sections.json"):
-              with open("ie_sections.json") as f:
-                  ie_sections = json.load(f)
-              if ie_sections:
-                  has_content = True
-                  out.append("<h1 class='paper'>The Indian Express</h1>")
-                  for sec_name, articles in ie_sections.items():
-                      out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
-                      for art_title, art_html in articles:
-                          out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
-                          out.append(art_html)
-
-          if not has_content:
-              print("No articles extracted from either source.")
-              exit(1)
-
-          out.append("</body></html>")
-          with open("combined_digest.html", "w", encoding="utf-8") as f:
-              f.write("\n".join(out))
-          EOF
-
-          python3 merge_multilevel.py
-
-          ebook-convert combined_digest.html "$FILE_NAME" \
-            --title "The Hindu & Indian Express (${EDITION_DATE})" \
-            --authors "Vajiram & Ravi Digest" \
-      
+          
