@@ -10,7 +10,12 @@ import trafilatura
 # 1. Force IPv4 & configure retries for Telegram API
 urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 tg_session = requests.Session()
-retries = Retry(total=5, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET", "POST"])
+retries = Retry(
+    total=5,
+    backoff_factor=1.5,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET", "POST"]
+)
 tg_session.mount("https://", HTTPAdapter(max_retries=retries))
 
 token = os.environ["TG_TOKEN"].strip()
@@ -148,11 +153,17 @@ if hindu_targets:
         "--recipe-specific-option", f"date:{edition_date}"
     ], check=False)
 
-# 3. Fetch Indian Express articles via Bing News RSS + Jina Reader
+# 3. Fetch Indian Express articles via Bing News RSS + clean curl_cffi Chrome session
 ie_sections = {}
 if ie_targets:
     os.makedirs("ie_images", exist_ok=True)
+    # Default chrome impersonation without custom header overrides preserves CloudFront-compatible TLS/HTTP2 fingerprint
     cffi_sess = cffi_requests.Session(impersonate="chrome")
+    try:
+        cffi_sess.get("https://indianexpress.com/news-sitemap.xml", timeout=20)
+    except Exception:
+        pass
+
     web_sess = requests.Session()
     web_sess.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -210,50 +221,6 @@ if ie_targets:
                 break
         return best_url, best_score
 
-    def fetch_ie_article_body(url, idx):
-        try:
-            r = cffi_sess.get(url, timeout=20)
-            if r.status_code == 200 and len(r.text) > 3000:
-                extracted_xml = trafilatura.extract(r.text, output_format="xml", include_comments=False)
-                if extracted_xml:
-                    xsoup = BeautifulSoup(extracted_xml, "xml")
-                    paras = [f"<p>{html.escape(p.get_text())}</p>" for p in xsoup.find_all("p") if len(p.get_text(strip=True)) > 20]
-                    if len(paras) >= 2:
-                        img_html = ""
-                        psoup = BeautifulSoup(r.text, "lxml")
-                        og_img = psoup.find("meta", property="og:image")
-                        if og_img and og_img.get("content"):
-                            try:
-                                ir = cffi_sess.get(og_img["content"], timeout=15)
-                                if ir.status_code == 200 and len(ir.content) > 2000:
-                                    ipath = os.path.abspath(f"ie_images/ie_{idx}.jpg")
-                                    with open(ipath, "wb") as imf:
-                                        imf.write(ir.content)
-                                    img_html = f'<p><img src="{ipath}" /></p>'
-                            except Exception:
-                                pass
-                        return img_html + "\n".join(paras)
-        except Exception as e:
-            print(f"Direct IE fetch fallback triggered for {url}: {e}")
-
-        try:
-            jr = web_sess.get(f"https://r.jina.ai/{url}", timeout=30)
-            if jr.status_code == 200 and len(jr.text) > 500:
-                lines = jr.text.splitlines()
-                paras = []
-                for ln in lines:
-                    ln = ln.strip()
-                    if not ln or ln.startswith(("Title:", "URL Source:", "Published Time:", "Markdown Content:", "![", "[!", "* ", "- ", "#", "Also Read", "Advertisement")):
-                        continue
-                    ln = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", ln)
-                    if len(ln) >= 45 and not ln.startswith(("http://", "https://")):
-                        paras.append(f"<p>{html.escape(ln)}</p>")
-                if len(paras) >= 2:
-                    return "\n".join(paras)
-        except Exception as e:
-            print(f"Jina fallback error for {url}: {e}")
-        return ""
-
     for idx, headline in enumerate(ie_targets, 1):
         best_url, best_score = find_ie_url(headline)
         if not best_url or best_score < 0.40:
@@ -261,15 +228,43 @@ if ie_targets:
             continue
 
         print(f"IE Matched ({best_score:.2f}): {headline} -> {best_url}")
-        body_html = fetch_ie_article_body(best_url, idx)
-        if not body_html:
-            print(f"IE Empty body: {best_url}")
+        try:
+            art_resp = cffi_sess.get(best_url, timeout=20)
+            print(f"  HTTP {art_resp.status_code} ({len(art_resp.text)} chars)")
+            if art_resp.status_code != 200 or "Request blocked" in art_resp.text:
+                continue
+            page_html = art_resp.text
+        except Exception as e:
+            print(f"  Fetch error for '{best_url}': {e}")
             continue
+
+        extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
+        if not extracted_xml:
+            continue
+
+        xsoup = BeautifulSoup(extracted_xml, "xml")
+        paras = [f"<p>{html.escape(p.get_text())}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
+        if not paras:
+            continue
+
+        img_html = ""
+        page_soup = BeautifulSoup(page_html, "lxml")
+        og_img = page_soup.find("meta", property="og:image")
+        if og_img and og_img.get("content"):
+            try:
+                img_resp = cffi_sess.get(og_img["content"], timeout=15)
+                if img_resp.status_code == 200 and len(img_resp.content) > 2000:
+                    img_path = os.path.abspath(f"ie_images/ie_{idx}.jpg")
+                    with open(img_path, "wb") as imf:
+                        imf.write(img_resp.content)
+                    img_html = f'<p><img src="{img_path}" /></p>'
+            except Exception:
+                pass
 
         sec_match = re.search(r"indianexpress\.com/article/([^/]+)/", best_url)
         sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
-        ie_sections.setdefault(sec_name, []).append((headline, body_html))
-        time.sleep(0.5)
+        ie_sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
+        time.sleep(0.6)
 
 # 4. Merge into 3-level HTML (Newspaper -> Section -> Article) with inline images
 def extract_structured_sections(epub_path, extract_dir):
@@ -408,4 +403,3 @@ if access_token:
             timeout=60
         ).json()
     print("Dropbox upload response ID:", dbx_up.get("id", dbx_up))
-      
