@@ -20,22 +20,24 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install trafilatura curl_cffi beautifulsoup4 lxml requests
 
-      - name: Fetch #ToBeReadVajiram Images from Telegram & Build Multi-Level EPUB
+      - name: Fetch Images, Build Multi-Level EPUB & Deliver
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DBX_REFRESH: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          DBX_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DBX_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
         run: |
+          set -e
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
 
-          cat << 'EOF' > fetch_tg_images.py
+          .venv/bin/python -c '
           import os, sys, socket, subprocess, requests
           from requests.adapters import HTTPAdapter
           from urllib3.util.retry import Retry
           import urllib3.util.connection as urllib3_cn
 
-          # Force IPv4 to avoid Telegram IPv6 TLS handshake resets on GitHub Actions
           urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
-
           session = requests.Session()
           retries = Retry(total=5, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET", "POST"])
           session.mount("https://", HTTPAdapter(max_retries=retries))
@@ -50,32 +52,24 @@ jobs:
               sys.exit(1)
 
           updates = resp.get("result", [])
-          print(f"Total updates fetched from Telegram: {len(updates)}")
-
-          tagged_images = []
-          fallback_images = []
+          tagged_images, fallback_images = [], []
 
           for upd in updates:
               msg = upd.get("message") or upd.get("channel_post")
               if not msg:
                   continue
-
               chat_id = str(msg.get("chat", {}).get("id", ""))
               if chat_id != target_chat and not upd.get("channel_post"):
                   continue
-
               file_id = None
               if msg.get("photo"):
                   file_id = msg["photo"][-1]["file_id"]
               elif msg.get("document") and str(msg["document"].get("mime_type", "")).startswith("image/"):
                   file_id = msg["document"]["file_id"]
-
               if not file_id:
                   continue
-
               caption = (msg.get("caption") or "").lower()
               msg_date = msg.get("date", 0)
-
               if "#tobereadvajiram" in caption:
                   tagged_images.append((msg_date, file_id))
               fallback_images.append((msg_date, file_id))
@@ -98,9 +92,7 @@ jobs:
                   print(f"Requests download failed ({e}), falling back to curl -4...")
                   subprocess.run(["curl", "-4", "-fsSL", "--retry", "4", "--retry-delay", "2", dl_url, "-o", out_file], check=True)
               print(f"Downloaded Telegram image {idx} ({os.path.getsize(out_file)} bytes)")
-          EOF
-
-          .venv/bin/python fetch_tg_images.py
+          '
 
           for IMG in img_*; do
             [ -f "$IMG" ] || continue
@@ -110,7 +102,7 @@ jobs:
             cat "ocr_${NUM}.txt"
           done
 
-          cat << 'EOF' > prepare_recipes.py
+          eval "$(python3 -c '
           import glob, re, json, datetime
 
           hindu_targets, ie_targets = [], []
@@ -120,7 +112,7 @@ jobs:
               with open(ocr_file, "r") as f:
                   raw_text = f.read()
 
-              date_match = re.search(r'(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})', raw_text, re.IGNORECASE)
+              date_match = re.search(r"(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})", raw_text, re.IGNORECASE)
               if date_match:
                   dt = datetime.datetime.strptime(f"{date_match.group(1)} {date_match.group(2).title()} {date_match.group(3)}", "%d %b %Y")
                   edition_date = dt.strftime("%Y-%m-%d")
@@ -128,14 +120,14 @@ jobs:
               header_area = raw_text[:350].upper()
               is_ie = "INDIAN EXPRESS" in header_area
 
-              flat_text = re.sub(r'\s+', ' ', raw_text)
-              chunks = re.split(r':\s*Page\s*\d+', flat_text, flags=re.IGNORECASE)
+              flat_text = re.sub(r"\s+", " ", raw_text)
+              chunks = re.split(r":\s*Page\s*\d+", flat_text, flags=re.IGNORECASE)
 
               targets = []
               for chunk in chunks[:-1]:
-                  chunk = re.split(r'[•\*\u2022¢]|THE HINDU|INDIAN EXPRESS', chunk, flags=re.IGNORECASE)[-1]
-                  cleaned = re.sub(r'^[\s\-\.\,\:\;\)\]\'\"_0-9|+=©]+', '', chunk).strip()
-                  cleaned = re.sub(r'^[eE]\s+(?=[A-Z])', '', cleaned).strip()
+                  chunk = re.split(r"[•\*\u2022¢]|THE HINDU|INDIAN EXPRESS", chunk, flags=re.IGNORECASE)[-1]
+                  cleaned = re.sub(r"^[\s\-\.\,\:\;\)\]\x27\"_0-9|+=©]+", "", chunk).strip()
+                  cleaned = re.sub(r"^[eE]\s+(?=[A-Z])", "", cleaned).strip()
                   if len(cleaned) >= 6:
                       targets.append(cleaned)
 
@@ -158,12 +150,12 @@ jobs:
               def inject_hindu(match):
                   indent = match.group(1)
                   return (
-                      f"{indent}title = item['articleheadline']\n"
+                      f"{indent}title = item[\x27articleheadline\x27]\n"
                       f"{indent}TARGETS = {repr(hindu_targets)}\n"
-                      f"{indent}t_clean = re.sub(r'[^a-z0-9\\s]', '', title.lower()).strip()\n"
+                      f"{indent}t_clean = re.sub(r\x27[^a-z0-9\\s]\x27, \x27\x27, title.lower()).strip()\n"
                       f"{indent}matched = any(\n"
-                      f"{indent}    difflib.SequenceMatcher(None, t_clean, re.sub(r'[^a-z0-9\\s]', '', tgt).strip()).ratio() > 0.72\n"
-                      f"{indent}    or re.sub(r'[^a-z0-9\\s]', '', tgt).strip() in t_clean\n"
+                      f"{indent}    difflib.SequenceMatcher(None, t_clean, re.sub(r\x27[^a-z0-9\\s]\x27, \x27\x27, tgt).strip()).ratio() > 0.72\n"
+                      f"{indent}    or re.sub(r\x27[^a-z0-9\\s]\x27, \x27\x27, tgt).strip() in t_clean\n"
                       f"{indent}    for tgt in TARGETS\n"
                       f"{indent})\n"
                       f"{indent}if not matched:\n"
@@ -171,21 +163,20 @@ jobs:
                   )
 
               code = code.replace("import re", "import difflib\nimport re", 1)
-              code, cnt = re.subn(r"^([ \t]*)title = item['articleheadline']", inject_hindu, code, count=1, flags=re.MULTILINE)
+              code, cnt = re.subn(r"^([ \t]*)title = item\[\x27articleheadline\x27\]", inject_hindu, code, count=1, flags=re.MULTILINE)
               assert cnt == 1, "Could not patch hindu.recipe"
               with open("hindu.recipe", "w") as f:
                   f.write(code)
-          EOF
+          ')"
 
-          eval "$(python3 prepare_recipes.py)"
           FILE_NAME="Vajiram_Daily_Digest_${EDITION_DATE}.epub"
-          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
+          echo "Building $FILE_NAME (Hindu=$HINDU_COUNT, IE=$IE_COUNT)"
 
           if [ "$HINDU_COUNT" -gt 0 ]; then
             ebook-convert hindu.recipe hindu.epub --recipe-specific-option location:delhi --recipe-specific-option date:$EDITION_DATE || true
           fi
 
-          cat << 'EOF' > fetch_ie.py
+          .venv/bin/python -c '
           import os, json, re, time, difflib, urllib.parse, trafilatura
           from curl_cffi import requests as cffi_requests
           from bs4 import BeautifulSoup
@@ -228,8 +219,7 @@ jobs:
           except Exception as e:
               print(f"Main sitemap lookup warning: {e}")
 
-          catalog = []
-          seen_urls = set()
+          catalog, seen_urls = [], set()
 
           def add_to_catalog(title_txt, href):
               if "indianexpress.com/article/" not in href:
@@ -275,6 +265,160 @@ jobs:
           }
 
           def norm(s):
-              s = re.sub(r'\bAl\b', 'AI', s)
-              s = re.sub(r'\bA(
+              s = re.sub(r"\bAl\b", "AI", s)
+              s = re.sub(r"\bA([a-z]{3,})", r"a \1", s)
+              return re.sub(r"[^a-z0-9\s]", " ", s.lower()).strip()
+
+          def keywords(s):
+              return {w for w in norm(s).split() if len(w) >= 3 and w not in STOPWORDS}
+
+          def score_candidate(t_norm, t_kw, cat_title, cat_url):
+              slug = norm(re.sub(r"-\d+/?$", "", cat_url.rstrip("/").split("/")[-1]).replace("-", " "))
+              c_norm = norm(cat_title) if cat_title else slug
+              seq_score = max(
+                  difflib.SequenceMatcher(None, t_norm, c_norm).ratio(),
+                  difflib.SequenceMatcher(None, t_norm, slug).ratio()
+              )
+              c_kw = keywords(f"{cat_title} {slug}")
+              kw_score = (len(t_kw & c_kw) / len(t_kw)) if t_kw else 0.0
+              score = max(seq_score, kw_score * 0.92)
+              if t_norm and (t_norm in c_norm or c_norm in t_norm):
+                  score = max(score, 0.95)
+              return score
+
+          for idx, headline in enumerate(targets, 1):
+              t_norm = norm(headline)
+              t_kw = keywords(headline)
+              best_url, best_score = None, 0.0
+
+              for cat_title, cat_url in catalog:
+                  score = score_candidate(t_norm, t_kw, cat_title, cat_url)
+                  if score > best_score:
+                      best_score = score
+                      best_url = cat_url
+
+              if not best_url or best_score < 0.50:
+                  try:
+                      search_q = urllib.parse.quote_plus(" ".join(list(t_kw)[:5]) or headline)
+                      s_resp = session.get(f"https://indianexpress.com/?s={search_q}", timeout=20)
+                      if s_resp.status_code == 200:
+                          s_soup = BeautifulSoup(s_resp.text, "lxml")
+                          for a in s_soup.find_all("a", href=True):
+                              href = a["href"].split("?")[0].split("#")[0]
+                              if "indianexpress.com/article/" not in href:
+                                  continue
+                              txt = a.get_text(" ", strip=True)
+                              sc = score_candidate(t_norm, t_kw, txt, href)
+                              if sc > best_score:
+                                  best_score = sc
+                                  best_url = href
+                  except Exception as e:
+                      print(f"IE site search fallback error for {headline}: {e}")
+
+              if not best_url or best_score < 0.48:
+                  print(f"IE Not found (best {best_score:.2f}): {headline}")
+                  continue
+
+              print(f"IE Matched ({best_score:.2f}): {headline} -> {best_url}")
+              try:
+                  art_resp = session.get(best_url, timeout=20)
+                  page_html = art_resp.text
+              except Exception as e:
+                  print(f"Fetch error for {best_url}: {e}")
+                  continue
+
+              extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
+              if not extracted_xml:
+                  continue
+
+              xsoup = BeautifulSoup(extracted_xml, "xml")
+              paras = [f"<p>{p.get_text()}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
+              if not paras:
+                  continue
+
+              img_html = ""
+              page_soup = BeautifulSoup(page_html, "lxml")
+              og_img = page_soup.find("meta", property="og:image")
+              if og_img and og_img.get("content"):
+                  try:
+                      img_resp = session.get(og_img["content"], timeout=15)
+                      if img_resp.status_code == 200 and len(img_resp.content) > 2000:
+                          img_path = os.path.abspath(f"ie_images/ie_{idx}.jpg")
+                          with open(img_path, "wb") as imf:
+                              imf.write(img_resp.content)
+                          img_html = f"<p><img src=\"{img_path}\" /></p>"
+                  except Exception:
+                      pass
+
+              sec_match = re.search(r"indianexpress\.com/article/([^/]+)/", best_url)
+              sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
+              sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
+              time.sleep(0.6)
+
+          with open("ie_sections.json", "w") as f:
+              json.dump(sections, f)
+          '
+
+          python3 -c '
+          import zipfile, os, html, json
+          from bs4 import BeautifulSoup
+
+          def extract_structured_sections(epub_path, extract_dir):
+              with zipfile.ZipFile(epub_path, "r") as zf:
+                  zf.extractall(extract_dir)
+
+              ncx_path = None
+              for root, _, files in os.walk(extract_dir):
+                  for fn in files:
+                      if fn.endswith(".ncx"):
+                          ncx_path = os.path.join(root, fn)
+                          break
+
+              sections = []
+              if ncx_path:
+                  with open(ncx_path, "r", encoding="utf-8", errors="ignore") as f:
+                      ncx = BeautifulSoup(f.read(), "xml")
+                  ncx_dir = os.path.dirname(ncx_path)
+                  nav_map = ncx.find("navMap")
+                  if nav_map:
+                      for sec_nav in nav_map.find_all("navPoint", recursive=False):
+                          sec_label = sec_nav.find("navLabel").get_text(strip=True) if sec_nav.find("navLabel") else "General"
+                          articles = []
+                          art_points = sec_nav.find_all("navPoint", recursive=False) or [sec_nav]
+                          for ap in art_points:
+                              art_title = ap.find("navLabel").get_text(strip=True) if ap.find("navLabel") else "Article"
+                              content_tag = ap.find("content")
+                              if not content_tag or not content_tag.get("src"):
+                                  continue
+                              src_file = content_tag["src"].split("#")[0]
+                              full_src = os.path.normpath(os.path.join(ncx_dir, src_file))
+                              if not os.path.exists(full_src):
+                                  continue
+                              art_dir = os.path.dirname(full_src)
+                              with open(full_src, "r", encoding="utf-8", errors="ignore") as af:
+                                  art_soup = BeautifulSoup(af.read(), "lxml")
+                              body = art_soup.find("body")
+                              if not body:
+                                  continue
+                              for img in body.find_all("img"):
+                                  src = img.get("src", "")
+                                  if src and not src.startswith(("http://", "https://", "data:", "/")):
+                                      abs_img = os.path.normpath(os.path.abspath(os.path.join(art_dir, src)))
+                                      if os.path.exists(abs_img):
+                                          img["src"] = abs_img
+                              for navbar in body.find_all("div", class_=lambda c: c and "calibre_navbar" in c):
+                                  navbar.decompose()
+                              for h in body.find_all(["h1", "h2", "h3"]):
+                                  h.name = "h4"
+                              articles.append((art_title, body.decode_contents()))
+                          if articles:
+                              sections.append((sec_label, articles))
+              return sections
+
+          out = [
+              "<!DOCTYPE html><html><head><meta charset=\x27utf-8\x27>",
+              "<style>",
+              "body { font-family: serif; line-height: 1.5; }",
+              "h1.paper { page-break-before: always; border-bottom: 2px solid #000; padding-bottom: 6px; }",
+              "h2.section { page-break-before: always; color: #222; border-bottom: 1px solid #666; }",
               
