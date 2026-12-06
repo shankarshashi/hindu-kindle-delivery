@@ -3,7 +3,7 @@ name: Telegram Vajiram Digest (Hindu & Indian Express)
 on:
   workflow_dispatch:
   schedule:
-    # Optional: runs automatically at 09:30 AM IST (04:00 UTC) every day
+    # Runs automatically at 09:30 AM IST (04:00 UTC) every day
     - cron: '0 4 * * *'
 
 jobs:
@@ -28,51 +28,76 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
 
           cat << 'EOF' > fetch_tg_images.py
-          import os, sys, requests
+          import os, sys, socket, subprocess, requests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          import urllib3.util.connection as urllib3_cn
+
+          # Force IPv4 to avoid Telegram IPv6 TLS handshake resets on GitHub Actions
+          urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+
+          session = requests.Session()
+          retries = Retry(total=5, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET", "POST"])
+          session.mount("https://", HTTPAdapter(max_retries=retries))
 
           token = os.environ["TG_TOKEN"].strip()
           target_chat = str(os.environ["TG_CHAT_ID"]).strip()
           base_url = f"https://api.telegram.org/bot{token}"
 
-          resp = requests.get(f"{base_url}/getUpdates", params={"limit": 100}, timeout=20).json()
+          resp = session.get(f"{base_url}/getUpdates", params={"limit": 100}, timeout=25).json()
           if not resp.get("ok"):
               print("Telegram getUpdates failed:", resp)
               sys.exit(1)
 
           updates = resp.get("result", [])
-          tagged_photos = []
-          fallback_photos = []
+          print(f"Total updates fetched from Telegram: {len(updates)}")
+
+          tagged_images = []
+          fallback_images = []
 
           for upd in updates:
               msg = upd.get("message") or upd.get("channel_post")
-              if not msg or not msg.get("photo"):
+              if not msg:
                   continue
+
               chat_id = str(msg.get("chat", {}).get("id", ""))
               if chat_id != target_chat and not upd.get("channel_post"):
                   continue
 
+              file_id = None
+              if msg.get("photo"):
+                  file_id = msg["photo"][-1]["file_id"]
+              elif msg.get("document") and str(msg["document"].get("mime_type", "")).startswith("image/"):
+                  file_id = msg["document"]["file_id"]
+
+              if not file_id:
+                  continue
+
               caption = (msg.get("caption") or "").lower()
-              # Highest resolution photo is always the last element in msg["photo"]
-              best_photo = msg["photo"][-1]["file_id"]
               msg_date = msg.get("date", 0)
 
               if "#tobereadvajiram" in caption:
-                  tagged_photos.append((msg_date, best_photo))
-              fallback_photos.append((msg_date, best_photo))
+                  tagged_images.append((msg_date, file_id))
+              fallback_images.append((msg_date, file_id))
 
-          # Prefer the 2 newest photos tagged #ToBeReadVajiram; otherwise take the 2 newest forwarded photos
-          selected = tagged_photos[-2:] if len(tagged_photos) >= 1 else fallback_photos[-2:]
+          selected = tagged_images[-2:] if len(tagged_images) >= 1 else fallback_images[-2:]
           if not selected:
-              print("No photos found in Telegram bot updates. Forward the Vajiram images to your bot first.")
+              print(f"No images found for chat_id={target_chat}.")
               sys.exit(1)
 
           for idx, (_, file_id) in enumerate(selected, 1):
-              f_info = requests.get(f"{base_url}/getFile", params={"file_id": file_id}, timeout=20).json()
+              f_info = session.get(f"{base_url}/getFile", params={"file_id": file_id}, timeout=25).json()
               file_path = f_info["result"]["file_path"]
-              img_bytes = requests.get(f"https://api.telegram.org/file/bot{token}/{file_path}", timeout=30).content
-              with open(f"img_{idx}", "wb") as out_f:
-                  out_f.write(img_bytes)
-              print(f"Downloaded Telegram image {idx} ({len(img_bytes)} bytes)")
+              dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+              out_file = f"img_{idx}"
+              try:
+                  img_bytes = session.get(dl_url, timeout=30).content
+                  with open(out_file, "wb") as out_f:
+                      out_f.write(img_bytes)
+              except Exception as e:
+                  print(f"Requests download failed ({e}), falling back to curl -4...")
+                  subprocess.run(["curl", "-4", "-fsSL", "--retry", "4", "--retry-delay", "2", dl_url, "-o", out_file], check=True)
+              print(f"Downloaded Telegram image {idx} ({os.path.getsize(out_file)} bytes)")
           EOF
 
           .venv/bin/python fetch_tg_images.py
@@ -146,7 +171,7 @@ jobs:
                   )
 
               code = code.replace("import re", "import difflib\nimport re", 1)
-              code, cnt = re.subn(r"^([ \t]*)title = item\['articleheadline'\]", inject_hindu, code, count=1, flags=re.MULTILINE)
+              code, cnt = re.subn(r"^([ \t]*)title = item['articleheadline']", inject_hindu, code, count=1, flags=re.MULTILINE)
               assert cnt == 1, "Could not patch hindu.recipe"
               with open("hindu.recipe", "w") as f:
                   f.write(code)
@@ -251,179 +276,5 @@ jobs:
 
           def norm(s):
               s = re.sub(r'\bAl\b', 'AI', s)
-              s = re.sub(r'\bA([a-z]{3,})', r'a \1', s)
-              return re.sub(r'[^a-z0-9\s]', ' ', s.lower()).strip()
-
-          def keywords(s):
-              return {w for w in norm(s).split() if len(w) >= 3 and w not in STOPWORDS}
-
-          def score_candidate(t_norm, t_kw, cat_title, cat_url):
-              slug = norm(re.sub(r'-\d+/?$', '', cat_url.rstrip("/").split("/")[-1]).replace("-", " "))
-              c_norm = norm(cat_title) if cat_title else slug
-              seq_score = max(
-                  difflib.SequenceMatcher(None, t_norm, c_norm).ratio(),
-                  difflib.SequenceMatcher(None, t_norm, slug).ratio()
-              )
-              c_kw = keywords(f"{cat_title} {slug}")
-              kw_score = (len(t_kw & c_kw) / len(t_kw)) if t_kw else 0.0
-              score = max(seq_score, kw_score * 0.92)
-              if t_norm and (t_norm in c_norm or c_norm in t_norm):
-                  score = max(score, 0.95)
-              return score
-
-          for idx, headline in enumerate(targets, 1):
-              t_norm = norm(headline)
-              t_kw = keywords(headline)
-              best_url, best_score = None, 0.0
-
-              for cat_title, cat_url in catalog:
-                  score = score_candidate(t_norm, t_kw, cat_title, cat_url)
-                  if score > best_score:
-                      best_score = score
-                      best_url = cat_url
-
-              if not best_url or best_score < 0.50:
-                  try:
-                      search_q = urllib.parse.quote_plus(" ".join(list(t_kw)[:5]) or headline)
-                      s_resp = session.get(f"https://indianexpress.com/?s={search_q}", timeout=20)
-                      if s_resp.status_code == 200:
-                          s_soup = BeautifulSoup(s_resp.text, "lxml")
-                          for a in s_soup.find_all("a", href=True):
-                              href = a["href"].split("?")[0].split("#")[0]
-                              if "indianexpress.com/article/" not in href:
-                                  continue
-                              txt = a.get_text(" ", strip=True)
-                              sc = score_candidate(t_norm, t_kw, txt, href)
-                              if sc > best_score:
-                                  best_score = sc
-                                  best_url = href
-                  except Exception as e:
-                      print(f"IE site search fallback error for '{headline}': {e}")
-
-              if not best_url or best_score < 0.48:
-                  print(f"IE Not found (best {best_score:.2f}): {headline}")
-                  continue
-
-              print(f"IE Matched ({best_score:.2f}): {headline} -> {best_url}")
-              try:
-                  art_resp = session.get(best_url, timeout=20)
-                  page_html = art_resp.text
-              except Exception as e:
-                  print(f"Fetch error for '{best_url}': {e}")
-                  continue
-
-              extracted_xml = trafilatura.extract(page_html, output_format="xml", include_comments=False)
-              if not extracted_xml:
-                  continue
-
-              xsoup = BeautifulSoup(extracted_xml, "xml")
-              paras = [f"<p>{p.get_text()}</p>" for p in xsoup.find_all("p") if p.get_text(strip=True)]
-              if not paras:
-                  continue
-
-              img_html = ""
-              page_soup = BeautifulSoup(page_html, "lxml")
-              og_img = page_soup.find("meta", property="og:image")
-              if og_img and og_img.get("content"):
-                  try:
-                      img_resp = session.get(og_img["content"], timeout=15)
-                      if img_resp.status_code == 200 and len(img_resp.content) > 2000:
-                          img_path = os.path.abspath(f"ie_images/ie_{idx}.jpg")
-                          with open(img_path, "wb") as imf:
-                              imf.write(img_resp.content)
-                          img_html = f'<p><img src="{img_path}" /></p>'
-                  except Exception:
-                      pass
-
-              sec_match = re.search(r'indianexpress\.com/article/([^/]+)/', best_url)
-              sec_name = sec_match.group(1).replace("-", " ").title() if sec_match else "General"
-              sections.setdefault(sec_name, []).append((headline, img_html + "\n".join(paras)))
-              time.sleep(0.6)
-
-          with open("ie_sections.json", "w") as f:
-              json.dump(sections, f)
-          EOF
-
-          .venv/bin/python fetch_ie.py
-
-          cat << 'EOF' > merge_multilevel.py
-          import zipfile, os, html, json
-          from bs4 import BeautifulSoup
-
-          def extract_structured_sections(epub_path, extract_dir):
-              with zipfile.ZipFile(epub_path, "r") as zf:
-                  zf.extractall(extract_dir)
-
-              ncx_path = None
-              for root, _, files in os.walk(extract_dir):
-                  for fn in files:
-                      if fn.endswith(".ncx"):
-                          ncx_path = os.path.join(root, fn)
-                          break
-
-              sections = []
-              if ncx_path:
-                  with open(ncx_path, "r", encoding="utf-8", errors="ignore") as f:
-                      ncx = BeautifulSoup(f.read(), "xml")
-                  ncx_dir = os.path.dirname(ncx_path)
-                  nav_map = ncx.find("navMap")
-                  if nav_map:
-                      for sec_nav in nav_map.find_all("navPoint", recursive=False):
-                          sec_label = sec_nav.find("navLabel").get_text(strip=True) if sec_nav.find("navLabel") else "General"
-                          articles = []
-                          art_points = sec_nav.find_all("navPoint", recursive=False) or [sec_nav]
-                          for ap in art_points:
-                              art_title = ap.find("navLabel").get_text(strip=True) if ap.find("navLabel") else "Article"
-                              content_tag = ap.find("content")
-                              if not content_tag or not content_tag.get("src"):
-                                  continue
-                              src_file = content_tag["src"].split("#")[0]
-                              full_src = os.path.normpath(os.path.join(ncx_dir, src_file))
-                              if not os.path.exists(full_src):
-                                  continue
-                              art_dir = os.path.dirname(full_src)
-                              with open(full_src, "r", encoding="utf-8", errors="ignore") as af:
-                                  art_soup = BeautifulSoup(af.read(), "lxml")
-                              body = art_soup.find("body")
-                              if not body:
-                                  continue
-                              for img in body.find_all("img"):
-                                  src = img.get("src", "")
-                                  if src and not src.startswith(("http://", "https://", "data:", "/")):
-                                      abs_img = os.path.normpath(os.path.abspath(os.path.join(art_dir, src)))
-                                      if os.path.exists(abs_img):
-                                          img["src"] = abs_img
-                              for navbar in body.find_all("div", class_=lambda c: c and "calibre_navbar" in c):
-                                  navbar.decompose()
-                              for h in body.find_all(["h1", "h2", "h3"]):
-                                  h.name = "h4"
-                              articles.append((art_title, body.decode_contents()))
-                          if articles:
-                              sections.append((sec_label, articles))
-              return sections
-
-          out = [
-              "<!DOCTYPE html><html><head><meta charset='utf-8'>",
-              "<style>",
-              "body { font-family: serif; line-height: 1.5; }",
-              "h1.paper { page-break-before: always; border-bottom: 2px solid #000; padding-bottom: 6px; }",
-              "h2.section { page-break-before: always; color: #222; border-bottom: 1px solid #666; }",
-              "h3.article { page-break-before: always; margin-top: 0.5em; }",
-              "img { max-width: 100%; height: auto; display: block; margin: 0.6em auto; }",
-              "</style></head><body>"
-          ]
-
-          has_content = False
-
-          if os.path.exists("hindu.epub"):
-              hindu_sections = extract_structured_sections("hindu.epub", "src_hindu")
-              if hindu_sections:
-                  has_content = True
-                  out.append("<h1 class='paper'>The Hindu</h1>")
-                  for sec_name, articles in hindu_sections:
-                      out.append(f"<h2 class='section'>{html.escape(sec_name)}</h2>")
-                      for art_title, art_html in articles:
-                          out.append(f"<h3 class='article'>{html.escape(art_title)}</h3>")
-                          out.append(art_html)
-
-          
+              s = re.sub(r'\bA(
+              
