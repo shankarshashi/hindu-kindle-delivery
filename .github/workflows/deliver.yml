@@ -1,10 +1,10 @@
 name: Daily Hindu Newspaper to Dropbox
 
 on:
-  schedule:
-    # Runs daily at 01:00 UTC (06:30 AM IST)
-    - cron: '0 1 * * *'
   workflow_dispatch:
+  schedule:
+    # Runs at 06:45 AM IST (01:15 UTC) daily so The Hindu's print index is live
+    - cron: '15 1 * * *'
 
 jobs:
   build-and-upload:
@@ -18,37 +18,51 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y calibre
 
-      - name: Convert The Hindu (Kolkata Edition) to EPUB
+      - name: Download Today's Hindu EPUB & Upload to Dropbox
+        env:
+          DBX_REFRESH: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          DBX_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DBX_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
         run: |
+          set -e
+          TODAY_IST=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
+          EPUB_FILE="The_Hindu_${TODAY_IST}.epub"
+          echo "Target IST Edition Date: ${TODAY_IST} (Delhi Edition)"
+
           curl -fsSL https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/hindu.recipe -o hindu.recipe
-          FILE_NAME="The_Hindu_Kolkata_$(date +%Y-%m-%d).epub"
-          echo "FILE_NAME=$FILE_NAME" >> $GITHUB_ENV
-          if ! ebook-convert hindu.recipe "$FILE_NAME" --recipe-specific-option location:kolkata; then
-            echo "Checking response from The Hindu..."
-            curl -s -A "Mozilla/5.0" "https://www.thehindu.com/todays-paper/$(date +%Y-%m-%d)/th_kolkata/" | head -n 25
+
+          SUCCESS=0
+          for ATTEMPT in 1 2 3; do
+            echo "=== Attempt ${ATTEMPT} of 3 ==="
+            if ebook-convert hindu.recipe "${EPUB_FILE}" \
+              --recipe-specific-option "location:delhi" \
+              --recipe-specific-option "date:${TODAY_IST}"; then
+              if [ -f "${EPUB_FILE}" ] && [ $(stat -c%s "${EPUB_FILE}") -gt 50000 ]; then
+                SUCCESS=1
+                break
+              fi
+            fi
+            echo "Edition not ready yet or transient fetch issue. Waiting 90 seconds before retry..."
+            sleep 90
+          done
+
+          if [ "${SUCCESS}" -ne 1 ]; then
+            echo "The Hindu (${TODAY_IST}) was not available after 3 attempts (likely a no-print holiday or delayed upload)."
             exit 1
           fi
 
-      - name: Upload to Dropbox
-        run: |
-          TOKEN_RESPONSE=$(curl -s -X POST https://api.dropboxapi.com/oauth2/token \
-            -d grant_type=refresh_token \
-            -d refresh_token="${{ secrets.DROPBOX_REFRESH_TOKEN }}" \
-            -u "${{ secrets.DROPBOX_APP_KEY }}:${{ secrets.DROPBOX_APP_SECRET }}")
+          echo "Built ${EPUB_FILE} ($(stat -c%s "${EPUB_FILE}") bytes)"
 
-          ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+          # Refresh Dropbox access token and upload to /Newspaper/
+          ACCESS_TOKEN=$(curl -fsSL -X POST https://api.dropboxapi.com/oauth2/token \
+            -u "${DBX_KEY}:${DBX_SECRET}" \
+            -d "grant_type=refresh_token" \
+            -d "refresh_token=${DBX_REFRESH}" | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
-          if [ -z "$ACCESS_TOKEN" ]; then
-            echo "Token refresh failed: $TOKEN_RESPONSE"
-            exit 1
-          fi
-
-          UPLOAD_RESPONSE=$(curl -s -X POST https://content.dropboxapi.com/2/files/upload \
-            --header "Authorization: Bearer $ACCESS_TOKEN" \
-            --header "Dropbox-API-Arg: {\"path\": \"/Newspaper/${{ env.FILE_NAME }}\",\"mode\": \"overwrite\",\"autorename\": false}" \
+          curl -fsSL -X POST https://content.dropboxapi.com/2/files/upload \
+            --header "Authorization: Bearer ${ACCESS_TOKEN}" \
+            --header "Dropbox-API-Arg: {\"path\": \"/Newspaper/${EPUB_FILE}\", \"mode\": \"overwrite\", \"autorename\": false}" \
             --header "Content-Type: application/octet-stream" \
-            --data-binary @"${{ env.FILE_NAME }}")
+            --data-binary @"${EPUB_FILE}"
 
-          echo "Dropbox response: $UPLOAD_RESPONSE"
-          echo "$UPLOAD_RESPONSE" | grep -q '"id":' || exit 1
-          
+          echo "Successfully uploaded /Newspaper/${EPUB_FILE} to Dropbox."
